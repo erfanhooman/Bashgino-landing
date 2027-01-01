@@ -51,8 +51,8 @@ Releases are fully automatic and tag-driven:
 
 ```bash
 git checkout main && git pull
-git tag -a v1.0.0 -m "Landing 1.0.0"
-git push origin v1.0.0
+./scripts/release.sh v1.0.0        # tags main and pushes the tag
+# (or: git tag -a v1.0.0 -m "Landing 1.0.0" && git push origin v1.0.0)
 ```
 
 ```
