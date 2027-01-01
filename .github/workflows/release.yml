@@ -69,21 +69,22 @@ jobs:
 
       - name: Check the public build variables are configured
         env:
-          APP_URL: ${{ vars.NEXT_PUBLIC_APP_URL }}
-          MARKETING_URL: ${{ vars.NEXT_PUBLIC_MARKETING_URL }}
+          APP_URL: ${{ vars.NEXT_PUBLIC_APP_URL || 'https://app.bashgino.ir' }}
+          MARKETING_URL: ${{ vars.NEXT_PUBLIC_MARKETING_URL || 'https://bashgino.ir' }}
         run: |
           set -euo pipefail
           # NEXT_PUBLIC_* are inlined at image build time: an empty value ships a
           # page whose CTAs are disabled and whose canonical URL is missing.
-          missing=0
+          # The workflow falls back to the production hosts, so the repository
+          # variables below are an override, not a requirement.
           for pair in "NEXT_PUBLIC_APP_URL=$APP_URL" "NEXT_PUBLIC_MARKETING_URL=$MARKETING_URL"; do
             name="${pair%%=*}"; value="${pair#*=}"
             if [[ -z "$value" ]]; then
-              echo "::error::repository variable $name is not set (Settings → Secrets and variables → Actions → Variables)"
-              missing=1
+              echo "::error::repository variable $name is empty — set it or drop the override"
+              exit 1
             fi
+            echo "using $name=$value"
           done
-          exit "$missing"
 
   # ── 2. the same checks a pull request must pass ──────────────────────────
   validate:
@@ -133,8 +134,8 @@ jobs:
           context: .
           push: true
           build-args: |
-            NEXT_PUBLIC_APP_URL=${{ vars.NEXT_PUBLIC_APP_URL }}
-            NEXT_PUBLIC_MARKETING_URL=${{ vars.NEXT_PUBLIC_MARKETING_URL }}
+            NEXT_PUBLIC_APP_URL=${{ vars.NEXT_PUBLIC_APP_URL || 'https://app.bashgino.ir' }}
+            NEXT_PUBLIC_MARKETING_URL=${{ vars.NEXT_PUBLIC_MARKETING_URL || 'https://bashgino.ir' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=landing
@@ -222,7 +223,7 @@ jobs:
         if: always()
         env:
           VERSION: ${{ needs.verify-tag.outputs.version }}
-          MARKETING_URL: ${{ vars.NEXT_PUBLIC_MARKETING_URL }}
+          MARKETING_URL: ${{ vars.NEXT_PUBLIC_MARKETING_URL || 'https://bashgino.ir' }}
         run: |
           {
             echo "### Landing deployment: ${VERSION}"

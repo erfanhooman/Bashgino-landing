@@ -42,10 +42,11 @@ In **Settings → Secrets and variables → Actions**:
 - Environment `production` (create it, used by the `deploy` job):
   - secrets `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_KNOWN_HOSTS` — the same
     values the app repo uses;
-- Variables:
-  - `NEXT_PUBLIC_APP_URL` (e.g. `https://app.bashgino.ir`) — baked into the bundle
-  - `NEXT_PUBLIC_MARKETING_URL` (e.g. `https://bashgino.ir`) — canonical/OG
-  - `VPS_PORT` (optional, default 22)
+- Variables (**optional overrides** — the workflow already defaults to the
+  production hosts, so a repo with only the four secrets works):
+  - `NEXT_PUBLIC_APP_URL` (default `https://app.bashgino.ir`) — baked into the bundle
+  - `NEXT_PUBLIC_MARKETING_URL` (default `https://bashgino.ir`) — canonical/OG
+  - `VPS_PORT` (default 22)
 
 The image is pushed with the workflow's `GITHUB_TOKEN`. If the
 `bashgino-landing` package was first created by another repository, grant this

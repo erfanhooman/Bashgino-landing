@@ -75,8 +75,9 @@ release.yml  verify the tag is semver on main
   (`LANDING_IMAGE_TAG`), which the app's compose file reads too — that is how the
   landing container keeps its image across app deploys.
 - Repo setup (one-time, per GitHub repo): four secrets in the `production`
-  environment (`VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_KNOWN_HOSTS`) and the
-  variables `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_MARKETING_URL`, `VPS_PORT`.
+  environment (`VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_KNOWN_HOSTS`); the
+  variables `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_MARKETING_URL`, `VPS_PORT` are
+  optional overrides (the workflow defaults to the production hosts and port 22).
   See `deploy/README.md`.
 
 ## The page
