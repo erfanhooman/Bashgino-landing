@@ -9,3 +9,5 @@ out/
 # Deploy state written on the VPS by deploy/scripts/deploy.sh
 deploy/.current_landing_release
 deploy/.landing_release_log
+deploy/.landing_pin
+deploy/.landing_watch_state

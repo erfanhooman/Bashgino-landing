@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ═══════════════════════════════════════════════════════════════════════════
 # Bashgino landing — production deploy. Runs ON THE VPS.
+# Image: ghcr.io/<owner>/bashgino-site:<tag> (published by this repo's release.yml)
 #
 #   ./scripts/deploy.sh v1.2.0
 #
@@ -59,7 +60,7 @@ GHCR_OWNER="$(env_get GHCR_OWNER)"; GHCR_OWNER="${GHCR_OWNER:-erfanhooman}"
 LANDING_HOST="$(env_get SERVER_NAME_LANDING)"
 [[ -n "$LANDING_HOST" ]] || die "SERVER_NAME_LANDING is empty in $ENV_FILE"
 HEALTH_INSECURE="${HEALTH_INSECURE:-$(env_get HEALTH_INSECURE)}"; HEALTH_INSECURE="${HEALTH_INSECURE:-0}"
-IMAGE="ghcr.io/${GHCR_OWNER}/bashgino-landing:${VERSION}"
+IMAGE="ghcr.io/${GHCR_OWNER}/bashgino-site:${VERSION}"
 
 # The health gate must measure the stack, not the VPS resolver — pin the public
 # host once and fall back to system DNS only if the lookup itself fails.
@@ -177,7 +178,7 @@ fi
 
 log "rolling back the landing to ${PREVIOUS}"
 set_landing_tag "$PREVIOUS"
-docker pull -q "ghcr.io/${GHCR_OWNER}/bashgino-landing:${PREVIOUS}" >/dev/null 2>&1 || true
+docker pull -q "ghcr.io/${GHCR_OWNER}/bashgino-site:${PREVIOUS}" >/dev/null 2>&1 || true
 compose up -d --no-deps landing
 compose exec -T nginx nginx -s reload || true
 

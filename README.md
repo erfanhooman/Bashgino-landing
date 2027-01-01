@@ -33,8 +33,8 @@ entire deployable artifact.
 
 | Variable | Meaning |
 | --- | --- |
-| `NEXT_PUBLIC_APP_URL` | Origin of the real app. All CTAs are built from it (`appUrl("/login")`, `appUrl("/register")`). Unset → CTAs are replaced by a configuration hint instead of dead buttons. |
-| `NEXT_PUBLIC_MARKETING_URL` | Public origin of this page. Used for canonical/OG metadata. |
+| `NEXT_PUBLIC_APP_URL` | Origin of the real app. All CTAs are built from it (`appUrl("/login")`, `appUrl("/register")`). Unset → CTAs are replaced by a configuration hint instead of dead buttons. The release workflow defaults it to `https://app.bashgino.ir`. |
+| `NEXT_PUBLIC_MARKETING_URL` | Public origin of this page. Used for canonical/OG metadata. The release workflow defaults it to `https://bashgino.ir`. |
 
 Both are **build-time** values: Next inlines `NEXT_PUBLIC_*` into the bundle, so
 changing a host requires a rebuild. They arrive as Docker build args (see
@@ -45,7 +45,7 @@ GitHub Actions.
 
 Production is a container in the `bashgino` compose stack on the VPS
 (`/opt/bashgino/deploy`), built from this repo and published to GHCR as
-`ghcr.io/erfanhooman/bashgino-landing:<tag>`.
+`ghcr.io/erfanhooman/bashgino-site:<tag>`.
 
 Releases are fully automatic and tag-driven:
 
@@ -58,27 +58,30 @@ git push origin v1.0.0
 ```
 release.yml  verify the tag is semver on main
   → validate   ci.yml (lint + build)
-  → build      image → ghcr.io/erfanhooman/bashgino-landing:v1.0.0
-  → deploy     SSH to the VPS: ship deploy/ → /opt/bashgino/deploy/landing,
-               run scripts/deploy.sh v1.0.0
-                 pull → recreate ONLY the `landing` container
-                 → reload nginx → health gate https://bashgino.ir/
-                 → automatic rollback to the previous landing tag on failure
+  → build      image → ghcr.io/erfanhooman/bashgino-site:v1.0.0
+
+VPS (systemd timer, every 2 minutes — deploy/systemd/bashgino-landing-watch.timer)
+  → watch-tags.sh sees the new tag, checks it out, runs its deploy/scripts/deploy.sh
+      pull → recreate ONLY the `landing` container → reload nginx
+      → health gate https://bashgino.ir/ → automatic rollback on failure
+      → the live tag is written to /opt/bashgino/deploy/.env.landing
 ```
 
-- `redeploy.yml` (Actions → "Deploy a published landing version") re-deploys or
-  rolls back to an already-published tag.
+Why the VPS pulls instead of a GitHub Actions SSH deploy: the landing repo then
+needs **no secrets at all** — the VPS already holds the GHCR read login and runs
+the deploy script itself. Tags are still the release switch, and the tag's own
+`deploy/` tree is what gets executed.
+
+- **Rollback:** `cd /opt/bashgino/deploy/landing && ./scripts/deploy.sh v1.0.0`
+  then `./scripts/pin.sh <that tag>` so the timer does not re-advance; release
+  the hold with `./scripts/pin.sh off`.
 - The page is served through the app stack's nginx; this repo never touches app
   containers, databases or certificates. The app's own release pipeline no
   longer builds or deploys the landing.
 - The active landing tag lives on the VPS at `/opt/bashgino/deploy/.env.landing`
   (`LANDING_IMAGE_TAG`), which the app's compose file reads too — that is how the
   landing container keeps its image across app deploys.
-- Repo setup (one-time, per GitHub repo): four secrets in the `production`
-  environment (`VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_KNOWN_HOSTS`); the
-  variables `NEXT_PUBLIC_APP_URL`, `NEXT_PUBLIC_MARKETING_URL`, `VPS_PORT` are
-  optional overrides (the workflow defaults to the production hosts and port 22).
-  See `deploy/README.md`.
+- One-time setup: `deploy/README.md`.
 
 ## The page
 
@@ -126,8 +129,8 @@ Keep these rules when editing:
 ├── public/                 # favicon, robots.txt, icons, og.png
 ├── Dockerfile              # build → nginx static image
 ├── nginx.conf              # static server config used by the image
-├── deploy/                 # VPS-side deploy script + runbook (shipped on release)
-└── .github/workflows/      # ci.yml · release.yml · redeploy.yml
+├── deploy/                 # VPS-side deploy script, tag watcher, systemd units
+└── .github/workflows/      # ci.yml · release.yml
 ```
 
 ## Android download

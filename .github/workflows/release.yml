@@ -10,15 +10,15 @@ name: Release
 # Flow:
 #   verify-tag  the tag exists on main and is semver
 #   validate    the same checks a pull request must pass (ci.yml)
-#   build       one image → GHCR: ghcr.io/<owner>/bashgino-landing:vX.Y.Z
-#   deploy      SSH to the VPS, ship deploy/ → /opt/bashgino/deploy/landing,
-#               run scripts/deploy.sh <tag>
-#                 pull → recreate ONLY the `landing` container → reload nginx
-#                 → health gate → automatic rollback on failure
+#   build       one image → GHCR: ghcr.io/<owner>/bashgino-site:vX.Y.Z
 #
-# The landing container lives in the `bashgino` compose stack, but this pipeline
-# never touches the app: the landing deploy script only recreates the `landing`
-# service. The app's release pipeline no longer builds or deploys this project.
+# Deployment is pulled by the VPS: a systemd timer there
+# (deploy/systemd/bashgino-landing-watch.timer) polls this repository's tags,
+# checks out the tag, runs its deploy/scripts/deploy.sh — pull → recreate ONLY
+# the `landing` container in the `bashgino` stack → reload nginx → health gate
+# → rollback on failure — and records the live tag in
+# /opt/bashgino/deploy/.env.landing. No SSH secret is needed in this repo, and
+# the app's release pipeline never builds or deploys the landing.
 # ═══════════════════════════════════════════════════════════════════════════
 
 on:
@@ -35,7 +35,10 @@ concurrency:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: bashgino-landing
+  # Published under its own package name: the `bashgino-landing` package was
+  # created by the app repository, and a workflow's GITHUB_TOKEN can only push
+  # to packages that belong to the repository it runs in.
+  IMAGE_NAME: bashgino-site
 
 jobs:
   # ── 1. the tag must be a release of main ─────────────────────────────────
@@ -67,7 +70,7 @@ jobs:
           echo "version=$TAG" >> "$GITHUB_OUTPUT"
           echo "TAG $TAG is a release of main"
 
-      - name: Check the public build variables are configured
+      - name: Resolve the public build variables
         env:
           APP_URL: ${{ vars.NEXT_PUBLIC_APP_URL || 'https://app.bashgino.ir' }}
           MARKETING_URL: ${{ vars.NEXT_PUBLIC_MARKETING_URL || 'https://bashgino.ir' }}
@@ -75,8 +78,8 @@ jobs:
           set -euo pipefail
           # NEXT_PUBLIC_* are inlined at image build time: an empty value ships a
           # page whose CTAs are disabled and whose canonical URL is missing.
-          # The workflow falls back to the production hosts, so the repository
-          # variables below are an override, not a requirement.
+          # The workflow falls back to the production hosts; repository variables
+          # are an override, not a requirement.
           for pair in "NEXT_PUBLIC_APP_URL=$APP_URL" "NEXT_PUBLIC_MARKETING_URL=$MARKETING_URL"; do
             name="${pair%%=*}"; value="${pair#*=}"
             if [[ -z "$value" ]]; then
@@ -141,96 +144,17 @@ jobs:
           cache-from: type=gha,scope=landing
           cache-to: type=gha,mode=max,scope=landing
 
-  # ── 4. promote the just-published tag to production ─────────────────────
-  deploy:
-    name: deploy ${{ needs.verify-tag.outputs.version }}
-    needs: [verify-tag, validate, build]
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: read
-    environment:
-      name: production
-    env:
-      DEPLOY_PATH: /opt/bashgino/deploy/landing
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          ref: ${{ needs.verify-tag.outputs.version }}
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Confirm the image exists
-        env:
-          VERSION: ${{ needs.verify-tag.outputs.version }}
-          OWNER: ${{ github.repository_owner }}
-        run: |
-          set -euo pipefail
-          ref="${REGISTRY}/${OWNER}/${IMAGE_NAME}:${VERSION}"
-          if ! docker manifest inspect "$ref" >/dev/null 2>&1; then
-            echo "::error::image $ref is not published — refusing to deploy"
-            exit 1
-          fi
-          echo "found $ref"
-
-      - name: Deploy over SSH
-        env:
-          VERSION: ${{ needs.verify-tag.outputs.version }}
-          VPS_HOST: ${{ secrets.VPS_HOST }}
-          VPS_USER: ${{ secrets.VPS_USER }}
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
-          VPS_PORT: ${{ vars.VPS_PORT || '22' }}
-        run: |
-          set -euo pipefail
-
-          for required in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS; do
-            if [[ -z "${!required:-}" ]]; then
-              echo "::error::secret $required is not configured for the production environment"
-              exit 1
-            fi
-          done
-
-          install -d -m 700 "$HOME/.ssh"
-          printf '%s\n' "$VPS_SSH_KEY" > "$HOME/.ssh/id_deploy"
-          chmod 600 "$HOME/.ssh/id_deploy"
-          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
-          chmod 644 "$HOME/.ssh/known_hosts"
-
-          remote() {
-            ssh -i "$HOME/.ssh/id_deploy" -p "$VPS_PORT" \
-                -o StrictHostKeyChecking=yes -o BatchMode=yes \
-                "${VPS_USER}@${VPS_HOST}" "$@"
-          }
-
-          echo "== syncing landing deploy files from $VERSION =="
-          # The VPS keeps its own release state (.current_landing_release) and
-          # never receives the app's .env.prod; only the deploy script is shipped.
-          tar -czf - -C deploy . \
-            | remote "mkdir -p '$DEPLOY_PATH' && tar -xzf - -C '$DEPLOY_PATH'"
-
-          echo "== deploying landing $VERSION =="
-          remote "cd '$DEPLOY_PATH' && chmod +x scripts/*.sh && ./scripts/deploy.sh '$VERSION'"
-
       - name: Summarize
-        if: always()
         env:
           VERSION: ${{ needs.verify-tag.outputs.version }}
           MARKETING_URL: ${{ vars.NEXT_PUBLIC_MARKETING_URL || 'https://bashgino.ir' }}
         run: |
           {
-            echo "### Landing deployment: ${VERSION}"
+            echo "### Landing image published: ${VERSION}"
             echo ""
             echo "| | |"
             echo "|---|---|"
-            echo "| landing | ${MARKETING_URL} |"
             echo "| image | ${REGISTRY}/${GITHUB_REPOSITORY_OWNER}/${IMAGE_NAME}:${VERSION} |"
-            echo "| rollback | Actions → Deploy a published landing version → older tag |"
+            echo "| landing | ${MARKETING_URL} |"
+            echo "| deploy | pulled by the VPS tag watcher within ~2 min |"
           } >> "$GITHUB_STEP_SUMMARY"

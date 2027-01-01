@@ -1,65 +1,96 @@
 # Deploying the landing
 
-The landing is published as `ghcr.io/erfanhooman/bashgino-landing:<tag>` and runs
+The landing is published as `ghcr.io/erfanhooman/bashgino-site:<tag>` and runs
 as the `landing` service inside the `bashgino` compose stack on the VPS
 (`/opt/bashgino/deploy`). This repo owns the image and the tag; the app repo owns
 the stack file, nginx and the certificate.
 
+## How a release reaches production
+
+```
+git tag -a v1.0.0 -m "Landing 1.0.0" && git push origin v1.0.0
+        │
+        ▼  GitHub Actions (release.yml)
+   verify-tag → validate (ci.yml) → build & push
+   ghcr.io/erfanhooman/bashgino-site:v1.0.0
+        │
+        ▼  VPS systemd timer, every 2 minutes
+   /opt/bashgino/deploy/landing/scripts/watch-tags.sh
+     • git ls-remote the tags of this repo
+     • newest semver tag != .current_landing_release → clone that tag
+     • copy its deploy/ tree here, run its scripts/deploy.sh <tag>
+         pull → .env.landing → compose up -d --no-deps landing
+         → nginx reload → health gate https://bashgino.ir/ → rollback on failure
+     • writes .current_landing_release; a failed tag is retried after 30 min
+```
+
+There are **no secrets in this repository**: the VPS already holds the GHCR read
+login (as the `deploy` user) and runs the deploy itself. GitHub only has to build
+and publish the image.
+
 | file on the VPS | written by | meaning |
 | --- | --- | --- |
-| `/opt/bashgino/deploy/landing/` | this repo's release workflow | deploy script + its release state |
+| `/opt/bashgino/deploy/landing/` | checkout of the released tag | deploy scripts, systemd units, state |
 | `/opt/bashgino/deploy/landing/.current_landing_release` | `scripts/deploy.sh` | the tag that is live now |
 | `/opt/bashgino/deploy/landing/.landing_release_log` | `scripts/deploy.sh` | one line per deploy / rollback |
+| `/opt/bashgino/deploy/landing/.landing_pin` | `scripts/pin.sh` | optional hold — keeps the watcher away |
+| `/opt/bashgino/deploy/landing/.landing_watch_state` | `scripts/watch-tags.sh` | failed-tag backoff |
 | `/opt/bashgino/deploy/.env.landing` | `scripts/deploy.sh` | `LANDING_IMAGE_TAG=<tag>` — read by compose |
 | `/opt/bashgino/deploy/.env.prod` | the operator (never by CI) | the rest of the stack's settings |
 
-## Release
+## The deploy script
 
-```bash
-git checkout main && git pull
-git tag -a v1.0.0 -m "Landing 1.0.0"
-git push origin v1.0.0
-```
+`scripts/deploy.sh <tag>` (run on the VPS by the watcher, or by hand):
 
-`release.yml` verifies the tag is semver on `main`, runs `ci.yml`, builds and
-pushes the image, then SSHes in and runs `scripts/deploy.sh v1.0.0`:
-
-1. the image must exist in GHCR (checked before anything is touched);
-2. pull it;
-3. write `.env.landing` (`LANDING_IMAGE_TAG=v1.0.0`, mode 600);
-4. `docker compose up -d --no-deps landing` — **only** the landing container;
-5. `nginx -s reload` (nginx caches the upstream address);
-6. health gate on `https://$SERVER_NAME_LANDING/`; on failure the previous tag
+1. the image `ghcr.io/<owner>/bashgino-site:<tag>` must exist in GHCR and pull;
+2. write `/opt/bashgino/deploy/.env.landing` (`LANDING_IMAGE_TAG=<tag>`, mode 600);
+3. `docker compose up -d --no-deps landing` — **only** the landing container;
+4. `nginx -s reload` (nginx caches the upstream address);
+5. health gate on `https://$SERVER_NAME_LANDING/`; on failure the previous tag
    goes back into `.env.landing` and the previous container is restored.
-
-`redeploy.yml` is the manual path (rollback / re-promote a published tag):
-Actions → **Deploy a published landing version** → enter the tag.
-
-## One-time setup on GitHub (this repo)
-
-In **Settings → Secrets and variables → Actions**:
-
-- Environment `production` (create it, used by the `deploy` job):
-  - secrets `VPS_HOST`, `VPS_USER`, `VPS_SSH_KEY`, `VPS_KNOWN_HOSTS` — the same
-    values the app repo uses;
-- Variables (**optional overrides** — the workflow already defaults to the
-  production hosts, so a repo with only the four secrets works):
-  - `NEXT_PUBLIC_APP_URL` (default `https://app.bashgino.ir`) — baked into the bundle
-  - `NEXT_PUBLIC_MARKETING_URL` (default `https://bashgino.ir`) — canonical/OG
-  - `VPS_PORT` (default 22)
-
-The image is pushed with the workflow's `GITHUB_TOKEN`. If the
-`bashgino-landing` package was first created by another repository, grant this
-repo write access: **GitHub → Packages → `bashgino-landing` → Settings → Manage
-Actions access → Add repository → `Bashgino-landing` → Write**.
 
 ## One-time setup on the VPS
 
-The landing deploys over SSH as the same `deploy` user the app uses; it needs
-nothing beyond what that user already has (docker, write access to
-`/opt/bashgino/deploy`, the shared GHCR read login). `.env.landing` is created
-by the first landing deploy (or seeded by hand with `LANDING_IMAGE_TAG=v1.4.0`
-so the app's compose file resolves the tag before the first landing release).
+```bash
+sudo mkdir -p /opt/bashgino/deploy/landing
+sudo chown deploy:deploy /opt/bashgino/deploy/landing
+# ship this repo's deploy/ tree there as the deploy user (git clone or scp), then:
+sudo cp /opt/bashgino/deploy/landing/systemd/bashgino-landing-watch.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now bashgino-landing-watch.timer
+systemctl list-timers bashgino-landing-watch.timer
+
+# seed the live tag so the app's compose file resolves before the first release
+# (mode 600, owner deploy):
+echo LANDING_IMAGE_TAG=v1.4.0 | sudo -u deploy tee /opt/bashgino/deploy/.env.landing >/dev/null
+sudo chmod 600 /opt/bashgino/deploy/.env.landing
+```
+
+The timer runs as the `deploy` user (docker group, write access to
+`/opt/bashgino/deploy`). Follow it with
+`journalctl -u bashgino-landing-watch.service -n 50`.
+
+## Rollback and holds
+
+```bash
+cd /opt/bashgino/deploy/landing
+./scripts/deploy.sh v1.0.0     # promote / roll back to a published tag
+./scripts/pin.sh v1.0.0        # hold the watcher on this tag
+./scripts/pin.sh off           # release the hold — the watcher follows the newest tag
+```
+
+`deploy.sh` restores the previous tag by itself when the health gate fails; the
+pin only exists so a deliberate manual rollback is not undone two minutes later.
+
+## GitHub setup (this repo)
+
+Nothing is required: the release workflow uses the automatic `GITHUB_TOKEN`
+(`packages: write`) and the public build-variable defaults. Repository variables
+`NEXT_PUBLIC_APP_URL` / `NEXT_PUBLIC_MARKETING_URL` only override the defaults
+(`https://app.bashgino.ir` / `https://bashgino.ir`).
+
+The image is published as its own package, `bashgino-site`, because a workflow's
+token can only push to packages that belong to its own repository.
 
 ## How the app stack reads it
 
@@ -67,7 +98,7 @@ The app repo's `deploy/docker-compose.prod.yml` declares:
 
 ```yaml
 landing:
-  image: ghcr.io/${GHCR_OWNER:-erfanhooman}/bashgino-landing:${LANDING_IMAGE_TAG:?...}
+  image: ghcr.io/${GHCR_OWNER:-erfanhooman}/bashgino-site:${LANDING_IMAGE_TAG:?...}
 ```
 
 and its `deploy.sh` passes `--env-file .env.landing` alongside `.env.prod`.

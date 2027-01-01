@@ -1,0 +1,14 @@
+[Unit]
+Description=Bashgino landing — deploy a newly tagged release
+Documentation=https://github.com/erfanhooman/Bashgino-landing/blob/main/deploy/README.md
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=deploy
+Group=deploy
+ExecStart=/opt/bashgino/deploy/landing/scripts/watch-tags.sh
+TimeoutStartSec=900
+Nice=10
