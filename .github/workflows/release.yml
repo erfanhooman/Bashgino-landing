@@ -1,0 +1,235 @@
+name: Release
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Landing release — triggered ONLY by a semantic version tag on main.
+#
+#   git checkout main && git pull
+#   git tag -a v1.0.0 -m "Landing 1.0.0"
+#   git push origin v1.0.0
+#
+# Flow:
+#   verify-tag  the tag exists on main and is semver
+#   validate    the same checks a pull request must pass (ci.yml)
+#   build       one image → GHCR: ghcr.io/<owner>/bashgino-landing:vX.Y.Z
+#   deploy      SSH to the VPS, ship deploy/ → /opt/bashgino/deploy/landing,
+#               run scripts/deploy.sh <tag>
+#                 pull → recreate ONLY the `landing` container → reload nginx
+#                 → health gate → automatic rollback on failure
+#
+# The landing container lives in the `bashgino` compose stack, but this pipeline
+# never touches the app: the landing deploy script only recreates the `landing`
+# service. The app's release pipeline no longer builds or deploys this project.
+# ═══════════════════════════════════════════════════════════════════════════
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: landing-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: bashgino-landing
+
+jobs:
+  # ── 1. the tag must be a release of main ─────────────────────────────────
+  verify-tag:
+    name: verify tag
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag
+        id: check
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$TAG' is not a semantic version tag (expected v1.2.3)"
+            exit 1
+          fi
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::Tag $TAG points at a commit that is not on main. Releases must come from main."
+            exit 1
+          fi
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+          echo "TAG $TAG is a release of main"
+
+      - name: Check the public build variables are configured
+        env:
+          APP_URL: ${{ vars.NEXT_PUBLIC_APP_URL }}
+          MARKETING_URL: ${{ vars.NEXT_PUBLIC_MARKETING_URL }}
+        run: |
+          set -euo pipefail
+          # NEXT_PUBLIC_* are inlined at image build time: an empty value ships a
+          # page whose CTAs are disabled and whose canonical URL is missing.
+          missing=0
+          for pair in "NEXT_PUBLIC_APP_URL=$APP_URL" "NEXT_PUBLIC_MARKETING_URL=$MARKETING_URL"; do
+            name="${pair%%=*}"; value="${pair#*=}"
+            if [[ -z "$value" ]]; then
+              echo "::error::repository variable $name is not set (Settings → Secrets and variables → Actions → Variables)"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+  # ── 2. the same checks a pull request must pass ──────────────────────────
+  validate:
+    name: validate
+    needs: verify-tag
+    uses: ./.github/workflows/ci.yml
+
+  # ── 3. build and publish one image ───────────────────────────────────────
+  build:
+    name: build image
+    needs: [verify-tag, validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}
+          tags: |
+            # v-prefixed on purpose: the same string the git tag, the deploy
+            # script and .current_landing_release all use, so nothing has to strip it.
+            type=semver,pattern=v{{version}},value=${{ needs.verify-tag.outputs.version }}
+            type=sha,prefix=sha-,format=short
+          labels: |
+            org.opencontainers.image.title=${{ env.IMAGE_NAME }}
+            org.opencontainers.image.version=${{ needs.verify-tag.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          build-args: |
+            NEXT_PUBLIC_APP_URL=${{ vars.NEXT_PUBLIC_APP_URL }}
+            NEXT_PUBLIC_MARKETING_URL=${{ vars.NEXT_PUBLIC_MARKETING_URL }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=landing
+          cache-to: type=gha,mode=max,scope=landing
+
+  # ── 4. promote the just-published tag to production ─────────────────────
+  deploy:
+    name: deploy ${{ needs.verify-tag.outputs.version }}
+    needs: [verify-tag, validate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: read
+    environment:
+      name: production
+    env:
+      DEPLOY_PATH: /opt/bashgino/deploy/landing
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.verify-tag.outputs.version }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Confirm the image exists
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          ref="${REGISTRY}/${OWNER}/${IMAGE_NAME}:${VERSION}"
+          if ! docker manifest inspect "$ref" >/dev/null 2>&1; then
+            echo "::error::image $ref is not published — refusing to deploy"
+            exit 1
+          fi
+          echo "found $ref"
+
+      - name: Deploy over SSH
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_PORT: ${{ vars.VPS_PORT || '22' }}
+        run: |
+          set -euo pipefail
+
+          for required in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS; do
+            if [[ -z "${!required:-}" ]]; then
+              echo "::error::secret $required is not configured for the production environment"
+              exit 1
+            fi
+          done
+
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$VPS_SSH_KEY" > "$HOME/.ssh/id_deploy"
+          chmod 600 "$HOME/.ssh/id_deploy"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+          remote() {
+            ssh -i "$HOME/.ssh/id_deploy" -p "$VPS_PORT" \
+                -o StrictHostKeyChecking=yes -o BatchMode=yes \
+                "${VPS_USER}@${VPS_HOST}" "$@"
+          }
+
+          echo "== syncing landing deploy files from $VERSION =="
+          # The VPS keeps its own release state (.current_landing_release) and
+          # never receives the app's .env.prod; only the deploy script is shipped.
+          tar -czf - -C deploy . \
+            | remote "mkdir -p '$DEPLOY_PATH' && tar -xzf - -C '$DEPLOY_PATH'"
+
+          echo "== deploying landing $VERSION =="
+          remote "cd '$DEPLOY_PATH' && chmod +x scripts/*.sh && ./scripts/deploy.sh '$VERSION'"
+
+      - name: Summarize
+        if: always()
+        env:
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          MARKETING_URL: ${{ vars.NEXT_PUBLIC_MARKETING_URL }}
+        run: |
+          {
+            echo "### Landing deployment: ${VERSION}"
+            echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| landing | ${MARKETING_URL} |"
+            echo "| image | ${REGISTRY}/${GITHUB_REPOSITORY_OWNER}/${IMAGE_NAME}:${VERSION} |"
+            echo "| rollback | Actions → Deploy a published landing version → older tag |"
+          } >> "$GITHUB_STEP_SUMMARY"

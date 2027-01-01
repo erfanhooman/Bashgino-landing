@@ -1,0 +1,7 @@
+# Indexing is controlled by the page metadata: a build without
+# NEXT_PUBLIC_MARKETING_URL emits `robots: noindex` (preview host), a configured
+# production build is indexable. robots.txt therefore allows crawling.
+User-agent: *
+Allow: /
+
+Sitemap: https://bashgino.ir/sitemap.xml

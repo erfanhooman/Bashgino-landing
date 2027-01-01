@@ -1,0 +1,123 @@
+name: Deploy a published landing version
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Re-deploy or roll back the landing to an already-published tag. Started by a
+# human, never by a push:
+#
+#   Actions → "Deploy a published landing version" → Run workflow → v1.0.0
+#
+# Nothing is rebuilt: the image published for that tag is immutable, so this is
+# also the rollback path (the previous tags stay in GHCR).
+# ═══════════════════════════════════════════════════════════════════════════
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Published landing version tag to deploy (e.g. v1.0.0)"
+        required: true
+        type: string
+      reason:
+        description: "Why this deployment is happening (recorded in the run summary)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: landing-deploy-production
+  cancel-in-progress: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: bashgino-landing
+  DEPLOY_PATH: /opt/bashgino/deploy/landing
+
+jobs:
+  deploy:
+    name: deploy ${{ inputs.version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment:
+      name: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Confirm the image exists
+        env:
+          VERSION: ${{ inputs.version }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$VERSION' is not a semantic version tag (expected v1.2.3)"
+            exit 1
+          fi
+          ref="${REGISTRY}/${OWNER}/${IMAGE_NAME}:${VERSION}"
+          if ! docker manifest inspect "$ref" >/dev/null 2>&1; then
+            echo "::error::image $ref is not published — refusing to deploy"
+            exit 1
+          fi
+          echo "found $ref"
+
+      - name: Deploy over SSH
+        env:
+          VERSION: ${{ inputs.version }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          VPS_PORT: ${{ vars.VPS_PORT || '22' }}
+        run: |
+          set -euo pipefail
+
+          for required in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS; do
+            if [[ -z "${!required:-}" ]]; then
+              echo "::error::secret $required is not configured for the production environment"
+              exit 1
+            fi
+          done
+
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$VPS_SSH_KEY" > "$HOME/.ssh/id_deploy"
+          chmod 600 "$HOME/.ssh/id_deploy"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 644 "$HOME/.ssh/known_hosts"
+
+          remote() {
+            ssh -i "$HOME/.ssh/id_deploy" -p "$VPS_PORT" \
+                -o StrictHostKeyChecking=yes -o BatchMode=yes \
+                "${VPS_USER}@${VPS_HOST}" "$@"
+          }
+
+          echo "== syncing landing deploy files =="
+          tar -czf - -C deploy . \
+            | remote "mkdir -p '$DEPLOY_PATH' && tar -xzf - -C '$DEPLOY_PATH'"
+
+          echo "== deploying landing $VERSION =="
+          remote "cd '$DEPLOY_PATH' && chmod +x scripts/*.sh && ./scripts/deploy.sh '$VERSION'"
+
+      - name: Summarize
+        if: always()
+        env:
+          VERSION: ${{ inputs.version }}
+          REASON: ${{ inputs.reason }}
+        run: |
+          {
+            echo "### Landing deployment: ${VERSION}"
+            echo ""
+            [[ -n "${REASON:-}" ]] && echo "_${REASON}_" && echo ""
+            echo "| | |"
+            echo "|---|---|"
+            echo "| image | ${REGISTRY}/${GITHUB_REPOSITORY_OWNER}/${IMAGE_NAME}:${VERSION} |"
+            echo "| rollback | run this workflow again with an older tag |"
+          } >> "$GITHUB_STEP_SUMMARY"

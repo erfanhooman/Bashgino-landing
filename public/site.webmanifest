@@ -1,0 +1,32 @@
+{
+  "name": "باشگینو",
+  "short_name": "باشگینو",
+  "description": "فضای کاری مربیان و باشگاه‌ها برای ساخت برنامه تمرینی، راهنمای اجرای حرکت، پیگیری شاگرد و ثبت پیشرفت.",
+  "lang": "fa",
+  "dir": "rtl",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#F9FAFB",
+  "theme_color": "#B91C1C",
+  "icons": [
+    {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

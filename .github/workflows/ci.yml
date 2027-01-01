@@ -1,0 +1,59 @@
+name: CI
+
+# Runs on every change that could reach production:
+#   * pull request to main — the gate that must be green before a release merge
+#   * push to develop      — integration branch, never deploys
+#   * workflow_call        — reused by release.yml so a tag runs the same checks
+#
+# Nothing here has write access and nothing here deploys.
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [main]
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  landing:
+    name: landing build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+      - run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Build (static export)
+        env:
+          NEXT_PUBLIC_APP_URL: https://app.example.invalid
+          NEXT_PUBLIC_MARKETING_URL: https://example.invalid
+        run: npm run build
+
+  # Same Dockerfile the release builds from — catches a broken image before a tag.
+  docker:
+    name: docker build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build landing image (never pushed here)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          build-args: |
+            NEXT_PUBLIC_APP_URL=https://app.example.invalid
+            NEXT_PUBLIC_MARKETING_URL=https://example.invalid

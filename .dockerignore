@@ -1,0 +1,16 @@
+node_modules
+.next
+out
+.git
+.gitignore
+
+# Real environment files never enter a build context; the app reads only the
+# NEXT_PUBLIC_* build args declared in the Dockerfile.
+.env
+.env.*
+!.env.example
+
+npm-debug.log*
+.DS_Store
+.github
+deploy
